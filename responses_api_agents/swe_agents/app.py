@@ -20,6 +20,7 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import sys
 import time
 import uuid
@@ -1390,9 +1391,28 @@ class RunOpenHandsAgent(BaseModel):
         log_file_path = logs_dir / f"{self.config.instance_id}_{command.mode}.log"
         log_file = open(log_file_path, "w")
 
-        process = await asyncio.create_subprocess_shell(apptainer_cmd, stdout=log_file, stderr=log_file)
+        # Own session, so that _kill_process_group reaches apptainer and the container, not only the /bin/sh wrapper:
+        # killing just the shell leaves the container running under init, e.g. an eval container that polls forever
+        # for a predictions file.
+        process = await asyncio.create_subprocess_shell(
+            apptainer_cmd, stdout=log_file, stderr=log_file, start_new_session=True
+        )
 
         return ActiveContainerCommand(process=process, log_file=log_file, log_file_path=log_file_path)
+
+    @staticmethod
+    async def _kill_process_group(process: Process, grace_s: float = 10) -> None:
+        # The group outlives the shell when apptainer is still cleaning up, so poll the group, not the shell.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                await asyncio.sleep(0.5)
+                os.killpg(process.pid, 0)
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await process.wait()
 
     async def _finish_container_command(
         self, active_command: ActiveContainerCommand, command: ExecuteContainerCommandArgs
@@ -1403,10 +1423,11 @@ class RunOpenHandsAgent(BaseModel):
             # Wait for completion with timeout
             await asyncio.wait_for(active_command.process.communicate(), timeout=command.timeout)
         except asyncio.TimeoutError:
-            if active_command.process.returncode is None:
-                active_command.process.kill()
-                await active_command.process.wait()
+            await self._kill_process_group(active_command.process)
             raise ValueError("Command timed out")
+        except asyncio.CancelledError:
+            await self._kill_process_group(active_command.process)
+            raise
         finally:
             active_command.log_file.close()
 
@@ -1436,9 +1457,7 @@ class RunOpenHandsAgent(BaseModel):
             )
 
     async def _kill_active_command(self, active_command: ActiveContainerCommand) -> None:
-        if active_command.process.returncode is None:
-            active_command.process.kill()
-            await active_command.process.wait()
+        await self._kill_process_group(active_command.process)
         active_command.log_file.close()
 
     async def process_single_datapoint(self) -> Optional[Path]:
@@ -1468,6 +1487,9 @@ class RunOpenHandsAgent(BaseModel):
                 openhands_active_command, self.config.agent_command
             )
             out_file = self._openhands_dir_copy_from_host(output_file_path=out_file_in_eval)
+        except asyncio.CancelledError:
+            await self._kill_active_command(eval_active_command)
+            raise
         except Exception as e:
             print(f"Agent command failed for {instance_id}: {e}", flush=True)
             try:
