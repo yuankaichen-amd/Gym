@@ -1861,11 +1861,20 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         ]
 
         openhands_dir = f"{params.openhands_setup_dir}/OpenHands"
+        # A node-local copy of the read-only OpenHands and miniforge3 trees (NG_OPENHANDS_LOCAL_SETUP_DIR) keeps every
+        # sandbox's Python startup off the shared filesystem; it is bound at the same destinations, and the writable
+        # subdirectories below still come from openhands_dir.
+        local_setup_dir = os.environ.get("NG_OPENHANDS_LOCAL_SETUP_DIR")
+        ro_setup_dir = (
+            local_setup_dir
+            if local_setup_dir and Path(local_setup_dir, "OpenHands").is_dir()
+            else params.openhands_setup_dir
+        )
         mount_args.extend(
             [
                 # Read-only base mounts (parent first)
-                f"--mount type=bind,src={openhands_dir},dst=/openhands_setup/OpenHands,ro",
-                f"--mount type=bind,src={openhands_dir},dst={openhands_dir},ro",
+                f"--mount type=bind,src={ro_setup_dir}/OpenHands,dst=/openhands_setup/OpenHands,ro",
+                f"--mount type=bind,src={ro_setup_dir}/OpenHands,dst={openhands_dir},ro",
                 f"--mount type=bind,src={openhands_dir}/.eval_sessions,dst=/openhands_setup/OpenHands/.eval_sessions",
                 f"--mount type=bind,src={openhands_dir}/.eval_sessions,dst={openhands_dir}/.eval_sessions",
                 f"--mount type=bind,src={openhands_dir}/logs,dst=/openhands_setup/OpenHands/logs",
@@ -1894,8 +1903,9 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             )
 
         miniforge3_path = Path(params.openhands_setup_dir) / "miniforge3"
-        mount_args.append(f"--mount type=bind,src={miniforge3_path},dst=/openhands_setup/miniforge3,ro")
-        mount_args.append(f"--mount type=bind,src={miniforge3_path},dst={miniforge3_path},ro")
+        miniforge3_src = Path(ro_setup_dir) / "miniforge3"
+        mount_args.append(f"--mount type=bind,src={miniforge3_src},dst=/openhands_setup/miniforge3,ro")
+        mount_args.append(f"--mount type=bind,src={miniforge3_src},dst={miniforge3_path},ro")
 
         # Add SWE-bench setup directory mount if available (for evaluation)
         # swe-bench-ext and nv-internal-1 don't use the swebench harness
