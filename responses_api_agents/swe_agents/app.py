@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import glob
+import hashlib
 import importlib.util
 import json
 import os
@@ -62,6 +63,121 @@ from responses_api_models.vllm_model.app import VLLMConverter, split_responses_i
 
 
 OPENHANDS_POLICY_OVERLAY_DIR = Path(__file__).parent / "openhands_policy_overlay"
+
+DOCKER_SIF_REPO = "mlperf-swe-sif"
+DOCKER_SANDBOX_LABEL = "mlperf-swe-sandbox=1"
+
+
+def docker_container_name(persistent_dir: Path, mode: str) -> str:
+    return f"swe-{hashlib.sha1(f'{persistent_dir}:{mode}'.encode()).hexdigest()[:20]}"
+
+
+async def remove_docker_container(command_str: str) -> None:
+    # Killing the docker client leaves its container running; remove it by name.
+    match = re.search(r"docker run .*?--name (\S+)", command_str)
+    if match:
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "rm", "-f", match.group(1), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+        )
+        await proc.wait()
+
+
+# Per-episode phase timestamps: one file per phase under <persistent_dir>/timing, written by the server, the docker
+# command line on the host, and the sandbox (as /trajectories_mount/timing/<name>). episode_timing_row() turns them
+# into one row of durations.
+TIMING_DIRNAME = "timing"
+EPISODE_TIMING_COLUMNS = (
+    "episode", "server", "instance_id", "request_ts", "resolved", "eval_timed_out", "agent_error_kind",
+    "ray_queue", "agent_image_ready", "agent_create_to_start", "agent_script", "oh_model_call", "oh_command_exec",
+    "oh_runtime_setup", "agent_chown", "agent_exit", "copy_out", "rw_rmtree", "rw_removed", "handoff",
+    "eval_image_ready", "eval_create_to_start", "eval_input_wait", "test_run", "eval_script_tail", "eval_chown",
+    "eval_exit", "runner_return", "scoring", "episode_total",
+)
+
+
+def mark_timing(persistent_dir: Path, name: str, value: Optional[str] = None) -> None:
+    try:
+        (Path(persistent_dir) / TIMING_DIRNAME / name).write_text(value if value is not None else f"{time.time():.6f}")
+    except OSError:
+        pass
+
+
+def episode_timing_row(persistent_dir: Path, server: str, instance_id: str, metrics: dict) -> dict:
+    tdir = Path(persistent_dir) / TIMING_DIRNAME
+    ts = {}
+    for f in tdir.glob("*") if tdir.is_dir() else []:
+        try:
+            ts[f.name] = f.read_text().strip()
+        except OSError:
+            pass
+
+    def t(name):
+        try:
+            return float(ts[name])
+        except (KeyError, ValueError):
+            return None
+
+    reports = glob.glob(str(Path(persistent_dir) / "eval-outputs" / "*" / "report.json"))
+    report_ts = os.path.getmtime(reports[0]) if reports else None
+
+    def d(a, b):
+        return f"{b - a:.3f}" if a is not None and b is not None else ""
+
+    def m(key):
+        v = metrics.get(key)
+        return f"{v:.3f}" if isinstance(v, (int, float)) else ""
+
+    setup = [metrics.get(k) for k in ("create_runtime_time", "connect_to_runtime_time", "initialize_runtime_time")]
+    return {
+        "episode": Path(persistent_dir).name,
+        "server": server,
+        "instance_id": instance_id,
+        "request_ts": f"{t('request'):.3f}" if t("request") else "",
+        "resolved": int(bool(metrics.get("resolved"))),
+        "eval_timed_out": int(bool(metrics.get("eval_timed_out"))),
+        "agent_error_kind": metrics.get("agent_error_kind") or "",
+        "ray_queue": d(t("request"), t("runner_start")),
+        "agent_image_ready": d(t("agent_launch"), t("agent_image_ready")),
+        "agent_create_to_start": d(t("agent_image_ready"), t("agent_start")),
+        "agent_script": d(t("agent_start"), t("agent_script_end")),
+        "oh_model_call": m("total_model_call_time"),
+        "oh_command_exec": m("total_command_exec_time"),
+        "oh_runtime_setup": f"{sum(setup):.3f}" if all(isinstance(v, (int, float)) for v in setup) else "",
+        "agent_chown": d(t("agent_script_end"), t("agent_chown_end")),
+        "agent_exit": d(t("agent_chown_end"), t("agent_exit_seen")),
+        "copy_out": d(t("copyout_start"), t("rmtree_start")),
+        "rw_rmtree": d(t("rmtree_start"), t("rmtree_end")),
+        "rw_removed": ts.get("rw_removed", ""),
+        "handoff": d(t("rmtree_end"), t("output_for_eval_written")),
+        "eval_image_ready": d(t("eval_launch"), t("eval_image_ready")),
+        "eval_create_to_start": d(t("eval_image_ready"), t("eval_start")),
+        "eval_input_wait": d(t("output_for_eval_written"), t("eval_input_seen")),
+        "test_run": d(t("eval_input_seen"), report_ts),
+        "eval_script_tail": d(report_ts, t("eval_script_end")),
+        "eval_chown": d(t("eval_script_end"), t("eval_chown_end")),
+        "eval_exit": d(t("eval_chown_end"), t("eval_exit_seen")),
+        "runner_return": d(t("eval_exit_seen"), t("runner_done")),
+        "scoring": d(t("runner_done"), t("scoring_end")),
+        "episode_total": d(t("request"), t("scoring_end")),
+    }
+
+
+def append_episode_timing_row(tsv_path: str, row: dict) -> None:
+    import fcntl
+
+    path = Path(tsv_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            if f.tell() == 0:
+                f.write("\t".join(EPISODE_TIMING_COLUMNS) + "\n")
+            f.write("\t".join(str(row.get(c, "")) for c in EPISODE_TIMING_COLUMNS) + "\n")
+            f.flush()
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 OPENHANDS_POLICY_OVERLAY_MOUNT = "/nemo_gym_policy_overlay"
 
 
@@ -120,6 +236,21 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
 
     apptainer_memory_limit_mb: int = Field(
         default=32 * 1024, description="Memory limit for the apptainer container (MB)"
+    )
+    sandbox_runtime: Literal["apptainer", "docker"] = Field(
+        default="apptainer",
+        description=(
+            "Runtime for the per-task sandboxes. 'docker' runs each resolved .sif as a Docker image (imported from "
+            "the SIF's root filesystem by docker_prepare_script), as root, with the same bind mounts."
+        ),
+    )
+    docker_prepare_script: Optional[str] = Field(
+        default=None,
+        description="Host script run as `<script> <sif> <image>` before each docker run; it must leave <image> present.",
+    )
+    episode_timing_tsv: Optional[str] = Field(
+        default=None,
+        description="If set, the server appends one row of per-episode phase durations (seconds) to this TSV.",
     )
 
     command_exec_timeout: int = Field(default=5 * 60, description="Timeout for executing the command (seconds)")
@@ -341,7 +472,10 @@ class BaseDatasetHarnessProcessor(BaseModel):
         pass
 
     def _get_command_sleep_until_predictions_file(self) -> str:
-        return f"until [ -f {self.config.output_for_eval_mounted_path} ]; do sleep 5; done"
+        return (
+            f"until [ -f {self.config.output_for_eval_mounted_path} ]; do sleep 5; done && "
+            f"{{ date +%s.%N > /trajectories_mount/{TIMING_DIRNAME}/eval_input_seen 2>/dev/null || true; }}"
+        )
 
 
 class SweBenchDatasetProcessor(BaseDatasetHarnessProcessor):
@@ -1341,6 +1475,7 @@ class ActiveContainerCommand(BaseModel):
     process: Process
     log_file: Any
     log_file_path: Path
+    command_str: str = ""
 
 
 class RunOpenHandsAgent(BaseModel):
@@ -1352,6 +1487,7 @@ class RunOpenHandsAgent(BaseModel):
         config_file_path = self.config.openhands_config_file_path
 
         eval_dir_on_host = self.config.openhands_rw_root / eval_dir_in_openhands
+        mark_timing(self.config.persistent_dir, "copyout_start")
         trajectories_root = self.config.trajectories_root
         llm_completions_dir = trajectories_root / "llm_completions" / data_point["instance_id"]
         trajectories_root.mkdir(parents=True, exist_ok=True)
@@ -1382,9 +1518,15 @@ class RunOpenHandsAgent(BaseModel):
                 llm_completions_dir / Path(latest_completion).name,
             )
 
+        mark_timing(self.config.persistent_dir, "rmtree_start")
         shutil.rmtree(eval_dir_on_host, ignore_errors=True)
+        removed = not eval_dir_on_host.exists()
         if self.config.openhands_rw_dir:
-            shutil.rmtree(self.config.openhands_rw_dir / ".eval_sessions", ignore_errors=True)
+            sessions_dir = self.config.openhands_rw_dir / ".eval_sessions"
+            shutil.rmtree(sessions_dir, ignore_errors=True)
+            removed = removed and not sessions_dir.exists()
+        mark_timing(self.config.persistent_dir, "rmtree_end")
+        mark_timing(self.config.persistent_dir, "rw_removed", "1" if removed else "0")
         try:
             Path(config_file_path).unlink()
         except OSError:
@@ -1401,6 +1543,7 @@ class RunOpenHandsAgent(BaseModel):
         log_file_path = logs_dir / f"{self.config.instance_id}_{command.mode}.log"
         log_file = open(log_file_path, "w")
 
+        mark_timing(self.config.persistent_dir, f"{command.mode}_launch")
         # Own session, so that _kill_process_group reaches apptainer and the container, not only the /bin/sh wrapper:
         # killing just the shell leaves the container running under init, e.g. an eval container that polls forever
         # for a predictions file.
@@ -1408,7 +1551,9 @@ class RunOpenHandsAgent(BaseModel):
             apptainer_cmd, stdout=log_file, stderr=log_file, start_new_session=True
         )
 
-        return ActiveContainerCommand(process=process, log_file=log_file, log_file_path=log_file_path)
+        return ActiveContainerCommand(
+            process=process, log_file=log_file, log_file_path=log_file_path, command_str=apptainer_cmd
+        )
 
     @staticmethod
     async def _kill_process_group(process: Process, grace_s: float = 10) -> None:
@@ -1432,11 +1577,14 @@ class RunOpenHandsAgent(BaseModel):
         try:
             # Wait for completion with timeout
             await asyncio.wait_for(active_command.process.communicate(), timeout=command.timeout)
+            mark_timing(self.config.persistent_dir, f"{command.mode}_exit_seen")
         except asyncio.TimeoutError:
             await self._kill_process_group(active_command.process)
+            await remove_docker_container(active_command.command_str)
             raise ValueError("Command timed out")
         except asyncio.CancelledError:
             await self._kill_process_group(active_command.process)
+            await remove_docker_container(active_command.command_str)
             raise
         finally:
             active_command.log_file.close()
@@ -1468,6 +1616,7 @@ class RunOpenHandsAgent(BaseModel):
 
     async def _kill_active_command(self, active_command: ActiveContainerCommand) -> None:
         await self._kill_process_group(active_command.process)
+        await remove_docker_container(active_command.command_str)
         active_command.log_file.close()
 
     async def process_single_datapoint(self) -> Optional[Path]:
@@ -1480,6 +1629,7 @@ class RunOpenHandsAgent(BaseModel):
             profiler.start()
 
         metrics = SWEBenchMetrics(ray_queue_time=time.time() - self.config.ray_queue_timestamp)
+        mark_timing(self.config.persistent_dir, "runner_start")
 
         metrics.openhands_run_time = -time.time()
         metrics.generation_apptainer_spinup_time = metrics.openhands_run_time
@@ -1549,6 +1699,7 @@ class RunOpenHandsAgent(BaseModel):
                     }
                 )
             )
+        mark_timing(self.config.persistent_dir, "output_for_eval_written")
 
         # Dump out dot and png files from profiling on OpenHands level
         if self.config.debug:
@@ -2009,6 +2160,9 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         if "SWE-rebench" in data_point["dataset_name"]:
             env_args = "--env _JAVA_OPTIONS=-Djava.net.preferIPv6Addresses=false "
 
+        if params.sandbox_runtime == "docker":
+            return self._build_docker_command(params, command, mount_str, env_args, container_script_path)
+
         # Launch Apptainer container and execute the script file
         apptainer_cmd = (
             f"apptainer exec --writable-tmpfs --cleanenv --pid --no-mount home,tmp,bind-paths "
@@ -2022,6 +2176,49 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             apptainer_cmd = f"ulimit -v {memory_limit_kb} && {apptainer_cmd}"
 
         return apptainer_cmd
+
+    def _build_docker_command(
+        self,
+        params: SWEBenchWrapperInstanceConfig,
+        command: ExecuteContainerCommandArgs,
+        mount_str: str,
+        env_args: str,
+        container_script_path: str,
+    ) -> str:
+        sif = str(params.container)
+        image = f"{DOCKER_SIF_REPO}:{hashlib.sha1(os.path.basename(sif).encode()).hexdigest()[:24]}"
+        name = docker_container_name(params.persistent_dir, command.mode)
+        prepare = ""
+        if params.docker_prepare_script:
+            prepare = f"{shlex.quote(params.docker_prepare_script)} {shlex.quote(sif)} {image} && "
+        host_mark = f"{params.persistent_dir}/{TIMING_DIRNAME}/{command.mode}"
+        memory_args = ""
+        if params.apptainer_memory_limit_mb is not None and params.apptainer_memory_limit_mb > 0:
+            memory_args = f"--memory {int(params.apptainer_memory_limit_mb)}m "
+        # An imported image has no ENV; Apptainer would source the SIF's /.singularity.d/env scripts (PATH, venv).
+        # The sandbox runs as root, so hand what it wrote back to the server's user afterwards: the server copies the
+        # owner-only completion files and deletes the episode's OpenHands folders (fakeroot writes them as that user).
+        # The episode's own folder (/trajectories_mount) holds everything the sandbox writes, including the per-episode
+        # .eval_sessions, logs and evaluation/oh, and nothing else the server writes there is root-owned, so the sweep
+        # touches only this container's files and does not grow with the run. Mounted repos (OpenHands) belong to that
+        # user, which root's git rejects as dubious ownership; fakeroot maps them to uid 0.
+        owner = f"{os.getuid()}:{os.getgid()}"
+        mark = f"/trajectories_mount/{TIMING_DIRNAME}/{command.mode}"
+        inner = (
+            f"date +%s.%N > {mark}_start 2>/dev/null; "
+            'for f in /.singularity.d/env/*.sh; do [ -r "$f" ] && . "$f"; done; '
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'; "
+            f"bash {container_script_path}; rc=$?; "
+            f"date +%s.%N > {mark}_script_end 2>/dev/null; "
+            f"find /trajectories_mount -user 0 -exec chown -h {owner} {{}} + 2>/dev/null; "
+            f"date +%s.%N > {mark}_chown_end 2>/dev/null && chown {owner} {mark}_chown_end 2>/dev/null; "
+            "exit $rc"
+        )
+        return (
+            f"{prepare}date +%s.%N > {shlex.quote(host_mark)}_image_ready && "
+            f"docker run --rm --init --name {name} --network host --label {DOCKER_SANDBOX_LABEL} "
+            f"{memory_args}{env_args}{mount_str} {image} bash -c {shlex.quote(inner)}"
+        )
 
     def _resolve_absolute_path(self, path: Optional[str]) -> Optional[str]:
         if not path:
@@ -2041,6 +2238,8 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         instance_dir = f"{instance_id}_{int(time.time() * 1000)}_{str(uuid.uuid4())[:8]}"
         persistent_dir = self._swe_bench_wrapper_server_config.base_results_dir / instance_dir
         persistent_dir.mkdir(parents=True, exist_ok=True)
+        (persistent_dir / TIMING_DIRNAME).mkdir(exist_ok=True)
+        mark_timing(persistent_dir, "request")
 
         agent_run_id = f"{instance_id}_{int(time.time())}_{str(uuid.uuid4())[:8]}"
 
@@ -2185,6 +2384,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         self, params: SWEBenchWrapperInstanceConfig, dataset_processor: BaseDatasetHarnessProcessor
     ) -> NeMoGymResponse:
         maybe_report_file = await runner_ray_remote.remote(params.model_dump())
+        mark_timing(params.persistent_dir, "runner_done")
         metrics_to_update = dict()
 
         if maybe_report_file:
@@ -2230,6 +2430,18 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         input_items, output_items = split_responses_input_output_items(responses_items)
 
         update_metrics(params.metrics_fpath, metrics_to_update)
+        mark_timing(params.persistent_dir, "scoring_end")
+        if self.config.episode_timing_tsv:
+            try:
+                row = episode_timing_row(
+                    params.persistent_dir,
+                    self.config.name,
+                    params.instance_id,
+                    json.loads(params.metrics_fpath.read_text()),
+                )
+                append_episode_timing_row(self.config.episode_timing_tsv, row)
+            except Exception as e:
+                print(f"Episode timing row failed for {params.instance_id}: {e!r}", flush=True)
 
         return NeMoGymResponse(
             id=f"swebench-{params.instance_id}",
