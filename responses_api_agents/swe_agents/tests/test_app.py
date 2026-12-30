@@ -1713,6 +1713,44 @@ class TestSWEBenchWrapperSetupParams:
             assert params.agent_command is not None
             assert params.metrics_fpath.exists()
 
+            rw_dir = params.persistent_dir / "openhands_rw"
+            assert params.openhands_rw_dir == rw_dir
+            assert (rw_dir / ".eval_sessions").is_dir()
+            assert f"src={rw_dir}/.eval_sessions,dst=/openhands_setup/OpenHands/.eval_sessions" in (
+                params.agent_apptainer_command_str
+            )
+            assert str(rw_dir / params.eval_dir_in_openhands) in params.agent_command.expected_file_pattern
+
+    def test_setup_params_shared_rw_dirs(self, monkeypatch) -> None:
+        monkeypatch.setenv("NG_OPENHANDS_SHARED_RW_DIRS", "1")
+        wrapper = _create_wrapper(monkeypatch)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            container_file = Path(tmpdir) / "django__django-12345.sif"
+            container_file.touch()
+            wrapper.config.container_formatter = [str(Path(tmpdir) / "{instance_id}.sif")]
+            self._setup_oh_dirs(wrapper)
+
+            body = NeMoGymResponseCreateParamsNonStreaming(
+                model="test-model",
+                input=[],
+                temperature=1.0,
+                top_p=1.0,
+                metadata={
+                    "problem_statement": "Fix bug",
+                    "instance_id": "django__django-12345",
+                    "base_commit": "abc123",
+                    "dataset_name": "SWE-bench",
+                    "split": "test",
+                    "instance_dict": json.dumps({"repo": "django/django"}),
+                },
+            )
+
+            params, _ = wrapper._setup_params(body)
+            oh_dir = wrapper._swe_bench_wrapper_server_config.openhands_setup_dir / "OpenHands"
+            assert params.openhands_rw_dir is None
+            assert params.openhands_rw_root == oh_dir
+            assert f"src={oh_dir}/.eval_sessions," in params.agent_apptainer_command_str
+
     def test_setup_params_nv_internal(self, monkeypatch) -> None:
         wrapper = _create_wrapper(monkeypatch)
         with tempfile.TemporaryDirectory() as tmpdir:

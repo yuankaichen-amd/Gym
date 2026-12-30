@@ -211,6 +211,14 @@ class SWEBenchWrapperInstanceConfig(SWEBenchWrapperServerConfig, SWEBenchWrapper
     profiling_mounted_dir: Path
     # API root (without /v1) that OpenHands sends model calls to instead of the configured model server.
     policy_base_url: Optional[str] = None
+    # Host directory behind OpenHands' writable .eval_sessions, logs and evaluation/oh. Per episode by default, because
+    # OpenHands lists .eval_sessions/sessions on every run and never prunes it, so a shared one slows down each episode.
+    # None keeps the shared directories inside the OpenHands setup (NG_OPENHANDS_SHARED_RW_DIRS=1).
+    openhands_rw_dir: Optional[Path] = None
+
+    @property
+    def openhands_rw_root(self) -> Path:
+        return self.openhands_rw_dir or Path(self.openhands_setup_dir) / "OpenHands"
 
     # Resolved prompt override fields (selected from agent_prompt_overrides based on instance_id)
     resolved_user_prompt_template: Optional[str] = None
@@ -1253,7 +1261,7 @@ AGENT_FRAMEWORK_COMMIT={self.config.agent_framework_commit} \\
         )
 
         search_path = os.path.join(
-            self.config.openhands_setup_dir / "OpenHands" / eval_dir_in_openhands,
+            self.config.openhands_rw_root / eval_dir_in_openhands,
             "**",
             "output.jsonl",
         )
@@ -1343,7 +1351,7 @@ class RunOpenHandsAgent(BaseModel):
         eval_dir_in_openhands = self.config.eval_dir_in_openhands
         config_file_path = self.config.openhands_config_file_path
 
-        eval_dir_on_host = Path(self.config.openhands_setup_dir) / "OpenHands" / eval_dir_in_openhands
+        eval_dir_on_host = self.config.openhands_rw_root / eval_dir_in_openhands
         trajectories_root = self.config.trajectories_root
         llm_completions_dir = trajectories_root / "llm_completions" / data_point["instance_id"]
         trajectories_root.mkdir(parents=True, exist_ok=True)
@@ -1375,6 +1383,8 @@ class RunOpenHandsAgent(BaseModel):
             )
 
         shutil.rmtree(eval_dir_on_host, ignore_errors=True)
+        if self.config.openhands_rw_dir:
+            shutil.rmtree(self.config.openhands_rw_dir / ".eval_sessions", ignore_errors=True)
         try:
             Path(config_file_path).unlink()
         except OSError:
@@ -1870,17 +1880,18 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             if local_setup_dir and Path(local_setup_dir, "OpenHands").is_dir()
             else params.openhands_setup_dir
         )
+        rw_dir = params.openhands_rw_root
         mount_args.extend(
             [
                 # Read-only base mounts (parent first)
                 f"--mount type=bind,src={ro_setup_dir}/OpenHands,dst=/openhands_setup/OpenHands,ro",
                 f"--mount type=bind,src={ro_setup_dir}/OpenHands,dst={openhands_dir},ro",
-                f"--mount type=bind,src={openhands_dir}/.eval_sessions,dst=/openhands_setup/OpenHands/.eval_sessions",
-                f"--mount type=bind,src={openhands_dir}/.eval_sessions,dst={openhands_dir}/.eval_sessions",
-                f"--mount type=bind,src={openhands_dir}/logs,dst=/openhands_setup/OpenHands/logs",
-                f"--mount type=bind,src={openhands_dir}/logs,dst={openhands_dir}/logs",
-                f"--mount type=bind,src={openhands_dir}/evaluation/oh,dst=/openhands_setup/OpenHands/evaluation/oh",
-                f"--mount type=bind,src={openhands_dir}/evaluation/oh,dst={openhands_dir}/evaluation/oh",
+                f"--mount type=bind,src={rw_dir}/.eval_sessions,dst=/openhands_setup/OpenHands/.eval_sessions",
+                f"--mount type=bind,src={rw_dir}/.eval_sessions,dst={openhands_dir}/.eval_sessions",
+                f"--mount type=bind,src={rw_dir}/logs,dst=/openhands_setup/OpenHands/logs",
+                f"--mount type=bind,src={rw_dir}/logs,dst={openhands_dir}/logs",
+                f"--mount type=bind,src={rw_dir}/evaluation/oh,dst=/openhands_setup/OpenHands/evaluation/oh",
+                f"--mount type=bind,src={rw_dir}/evaluation/oh,dst={openhands_dir}/evaluation/oh",
                 # Data
                 f"--mount type=bind,src={dataset_path_to_mount},dst=/root/dataset/data.jsonl",
             ]
@@ -2064,6 +2075,11 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
         container = self._find_container(problem_info)
 
         eval_dir_in_openhands = f"evaluation/oh/{agent_run_id}"
+        openhands_rw_dir = None
+        if os.environ.get("NG_OPENHANDS_SHARED_RW_DIRS") != "1":
+            openhands_rw_dir = persistent_dir / "openhands_rw"
+            for subdir in (".eval_sessions", "logs", "evaluation/oh"):
+                (openhands_rw_dir / subdir).mkdir(parents=True, exist_ok=True)
         openhands_config_file_path = f"/tmp/config_{agent_run_id}.toml"
 
         agent_script_name = f"agent_script_{agent_run_id}.sh"
@@ -2093,6 +2109,7 @@ class SWEBenchWrapper(SimpleResponsesAPIAgent):
             model_patch_path=persistent_dir / "patch.diff",
             container=container,
             eval_dir_in_openhands=eval_dir_in_openhands,
+            openhands_rw_dir=openhands_rw_dir,
             openhands_config_file_path=openhands_config_file_path,
             agent_script_path=agent_script_path,
             final_eval_apptainer_spinup_timestamp_fpath=persistent_dir / "final_eval_apptainer_spinup_timestamp",
